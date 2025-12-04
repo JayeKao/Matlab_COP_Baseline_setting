@@ -1,0 +1,159 @@
+%% Real-time COP ML feedback: baseline + time-series trajectory
+% with smoothing + initial 5 s countdown before baseline
+%
+% Usage:
+% 1. Start QTM in Live View.
+% 2. Enable Real-Time Output in QTM.
+% 3. Make sure ForceSingle (Application point X/Y) is available.
+
+clc;
+
+%% 1. Connect to QTM RT server
+ip = '127.0.0.1';
+QCM('connect', ip, 'frameinfo', 'ForceSingle');
+disp('Connected to QTM.');
+
+%% 2. Create the feedback figure (so the subject sees the screen first)
+figure('Name', 'Real-time COP ML (relative to baseline, smoothed)');
+hold on; grid on;
+
+windowSec = 30;   % Time window shown on the x-axis (seconds)
+mlRange  = 40;    % Y-axis range: e.g., ±40 mm
+
+xlim([0 windowSec]);
+ylim([-mlRange mlRange]);
+
+xlabel('Time (s)');
+ylabel('COP ML relative to baseline (mm)');
+
+% Draw baseline line placeholder at y = 0
+plot([0 windowSec], [0 0], 'k--', 'LineWidth', 1.5);
+
+% Trajectory line and current point (smoothed ML)
+hLine = plot(nan, nan, '-', 'LineWidth', 1.5);
+hDot  = plot(0, 0, 'o', 'MarkerSize', 8, 'LineWidth', 1.5);
+
+% Buffers for storing time and ML values
+tVec         = [];
+mlRel_raw    = [];
+mlRel_smooth = [];
+
+% Smoothing parameter (moving average window size)
+smoothWin = 5;   % Use the last 5 samples for moving average
+
+%% 2.5 Initial 5 s countdown: time to walk onto the force plate
+preDelay = 5;   % Countdown duration before baseline collection
+disp(['Feedback screen is shown. Baseline collection will start in ', num2str(preDelay), ' seconds.']);
+disp('Find your stable position');
+
+tPre = tic;
+while toc(tPre) < preDelay && ishandle(hDot)
+    [frameInfo, F] = QCM; %#ok<ASGLU>  % Just keep the connection alive
+    remaining = ceil(preDelay - toc(tPre));
+
+    % Update the title as a countdown
+    title(sprintf('Preparation: baseline starts in %d s. Please step onto the force plate and get ready.', remaining));
+
+    drawnow;
+    pause(0.01);
+end
+
+%% 3. Baseline phase (subject stands still for a few seconds)
+baselineDuration = 5;   % Duration used to compute baseline (seconds)
+baselineML = [];
+
+tStart = tic;
+disp(['Baseline collection started (', num2str(baselineDuration), ' s). Please stand as still as possible...']);
+
+while toc(tStart) < baselineDuration && ishandle(hDot)
+    [frameInfo, F] = QCM;
+
+    if isempty(F) || all(isnan(F(:)))
+        pause(0.001);
+        continue;
+    end
+
+    % ForceSingle: [Fx Fy Fz Mx My Mz AppX AppY AppZ]
+    % Here we use AppY (F(8)) as the ML direction.
+    % If you want to invert direction, use: COPx = -F(8);
+    COPx = F(8);
+
+    baselineML(end+1,1) = COPx;
+
+    % Show remaining baseline time in the title
+    remaining = ceil(baselineDuration - toc(tStart));
+    title(sprintf('Computing baseline. Please stand still (remaining %d s)...', remaining));
+    drawnow;
+end
+
+% Baseline = mean COP ML over baselineDuration seconds
+baseML = mean(baselineML, 'omitnan');
+fprintf('Baseline ML computed: %.2f (force plate units)\n', baseML);
+disp('All subsequent values are shown as ML deviations relative to this baseline (COP - baseline).');
+
+% Update title after baseline is done
+title('COP ML trajectory (baseline at 0, smoothed)');
+
+%% 4. Main loop: record & display ML trajectory
+disp('Starting real-time COP ML feedback (relative to baseline = 0, smoothed).');
+disp('Close the figure window to end this trial.');
+
+t0 = tic;
+
+try
+    while ishandle(hDot)
+        [frameInfo, F] = QCM;
+
+        if isempty(F) || all(isnan(F(:)))
+            pause(0.001);
+            continue;
+        end
+
+        % Use AppY as ML (invert sign here if you prefer opposite direction)
+        COPx = F(8);    % If needed: COPx = -F(8);
+
+        % Raw ML deviation relative to baseline
+        ml_now_raw = COPx - baseML;
+
+        % Current time (seconds) from the start of feedback phase
+        t_now = toc(t0);
+
+        % Store raw values
+        tVec(end+1,1)      = t_now;
+        mlRel_raw(end+1,1) = ml_now_raw;
+
+        % Moving average smoothing for display
+        if length(mlRel_raw) >= smoothWin
+            ml_now_smooth = mean(mlRel_raw(end-smoothWin+1:end));
+        else
+            ml_now_smooth = mean(mlRel_raw);
+        end
+        mlRel_smooth(end+1,1) = ml_now_smooth;
+
+        % Update line and point (using smoothed data for display)
+        set(hLine, 'XData', tVec, 'YData', mlRel_smooth);
+        set(hDot,  'XData', t_now, 'YData', ml_now_smooth);
+
+        % Keep x-axis showing the last windowSec seconds
+        if t_now > windowSec
+            xlim([t_now-windowSec, t_now]);
+        end
+
+        drawnow limitrate;
+    end
+catch ME
+    warning('Error in realtime ML loop: %s', ME.message);
+end
+
+%% 5. Disconnect and export data to workspace
+QCM('disconnect');
+disp('Disconnected from QTM.');
+
+COP_ML_time_raw    = [tVec mlRel_raw];      % [time(s), ML_raw(mm)]
+COP_ML_time_smooth = [tVec mlRel_smooth];   % [time(s), ML_smoothed(mm)]
+
+assignin('base', 'COP_ML_time_raw',    COP_ML_time_raw);
+assignin('base', 'COP_ML_time_smooth', COP_ML_time_smooth);
+
+disp('COP_ML_time_raw    (time x ML_raw) has been saved to the workspace.');
+disp('COP_ML_time_smooth (time x ML_smoothed) has been saved to the workspace.');

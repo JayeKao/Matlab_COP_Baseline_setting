@@ -1,0 +1,163 @@
+%% Real-time COP ML "No Feedback" (horizontal, time-series layout)
+% Baseline + single point moving right along y = 0 with time.
+% The dot does NOT reflect COP sway; COP is only recorded for analysis.
+%
+% Usage:
+% 1. Start QTM in Live View.
+% 2. Enable Real-Time Output in QTM.
+% 3. Make sure ForceSingle (Application point X/Y) is available.
+
+clc;
+
+%% 1. Connect to QTM RT server
+ip = '127.0.0.1';
+QCM('connect', ip, 'frameinfo', 'ForceSingle');
+disp('Connected to QTM.');
+
+%% 2. Create the feedback figure (subject sees this first)
+figure('Name', 'Real-time COP ML (No Feedback, horizontal time marker)');
+hold on; grid on;
+
+windowSec = 30;   % Time window shown on the x-axis (seconds)
+mlRange  = 40;    % Y-axis range: e.g., ±40 mm
+
+xlim([0 windowSec]);
+ylim([-mlRange mlRange]);
+
+xlabel('Time (s)');
+ylabel('COP ML relative to baseline (mm)');
+
+% Horizontal baseline line at y = 0 (subject's average stance position)
+hBase = plot([0 windowSec], [0 0], 'k--', 'LineWidth', 1.5);
+
+% Single point that will move RIGHT along y = 0 with time
+hDot  = plot(0, 0, 'o', 'MarkerSize', 8, 'LineWidth', 1.5);
+
+% Buffers for storing time and ML values (for analysis)
+tVec         = [];
+mlRel_raw    = [];
+mlRel_smooth = [];
+
+% Smoothing parameter (moving average window size)
+smoothWin = 5;   % Use the last 5 samples for moving average
+
+%% 2.5 Initial 5 s countdown: time to find a stable position
+preDelay = 5;   % Countdown duration before baseline collection
+disp(['Feedback screen is shown. Baseline collection will start in ', num2str(preDelay), ' seconds.']);
+disp('Find your stable position.');
+
+tPre = tic;
+while toc(tPre) < preDelay && ishandle(hDot)
+    [frameInfo, F] = QCM; %#ok<ASGLU>  % Just keep the connection alive
+    remaining = ceil(preDelay - toc(tPre));
+
+    % Update the title as a countdown
+    title(sprintf('Preparation: baseline starts in %d s. Please step onto the force plate and get ready.', remaining));
+
+    drawnow;
+    pause(0.01);
+end
+
+%% 3. Baseline phase (subject stands still for a few seconds)
+baselineDuration = 5;   % Duration used to compute baseline (seconds)
+baselineML = [];
+
+tStart = tic;
+disp(['Baseline collection started (', num2str(baselineDuration), ' s). Please stand as still as possible...']);
+
+while toc(tStart) < baselineDuration && ishandle(hDot)
+    [frameInfo, F] = QCM;
+
+    if isempty(F) || all(isnan(F(:)))
+        pause(0.001);
+        continue;
+    end
+
+    % ForceSingle: [Fx Fy Fz Mx My Mz AppX AppY AppZ]
+    % Here we use AppY (F(8)) as the ML direction.
+    % For analysis only; NOT shown visually.
+    COPx = F(8);
+
+    baselineML(end+1,1) = COPx;
+
+    % Show remaining baseline time in the title
+    remaining = ceil(baselineDuration - toc(tStart));
+    title(sprintf('Computing baseline. Please stand still (remaining %d s)...', remaining));
+    drawnow;
+end
+
+% Baseline = mean COP ML over baselineDuration seconds
+baseML = mean(baselineML, 'omitnan');
+fprintf('Baseline ML computed: %.2f (force plate units)\n', baseML);
+disp('Subsequent COP values will be stored as ML deviations relative to this baseline (COP - baseline), but not shown visually.');
+
+% Update title after baseline is done
+title('Time marker only (no COP feedback; baseline at y = 0).');
+
+%% 4. Main loop: record COP but display only a time marker on baseline
+disp('Starting real-time "No Feedback" trial (dot moves only with time).');
+disp('Close the figure window to end this trial.');
+
+t0 = tic;
+
+try
+    while ishandle(hDot)
+        [frameInfo, F] = QCM;
+
+        if isempty(F) || all(isnan(F(:)))
+            pause(0.001);
+            continue;
+        end
+
+        % Use AppY as ML for data recording ONLY
+        COPx = F(8);    % For analysis; not used in visual feedback
+
+        % Raw ML deviation relative to baseline
+        ml_now_raw = COPx - baseML;
+
+        % Current time (seconds) from the start of feedback phase
+        t_now = toc(t0);
+
+        % Store raw values for analysis
+        tVec(end+1,1)      = t_now;
+        mlRel_raw(end+1,1) = ml_now_raw;
+
+        % Moving average smoothing (for analysis if needed)
+        if length(mlRel_raw) >= smoothWin
+            ml_now_smooth = mean(mlRel_raw(end-smoothWin+1:end));
+        else
+            ml_now_smooth = mean(mlRel_raw);
+        end
+        mlRel_smooth(end+1,1) = ml_now_smooth;
+
+        % 👉 VISUAL PART (No feedback):
+        % Dot only moves RIGHT along the baseline (y = 0), independent of COP.
+        set(hDot, 'XData', t_now, 'YData', 0);
+
+        % Keep x-axis (Time) showing the last windowSec seconds
+        if t_now > windowSec
+            xlim([t_now-windowSec, t_now]);
+        end
+
+        % Keep the baseline line spanning the current visible time window
+        xl = xlim;
+        set(hBase, 'XData', xl, 'YData', [0 0]);
+
+        drawnow limitrate;
+    end
+catch ME
+    warning('Error in realtime No-Feedback loop: %s', ME.message);
+end
+
+%% 5. Disconnect and export data to workspace
+QCM('disconnect');
+disp('Disconnected from QTM.');
+
+COP_ML_time_raw    = [tVec mlRel_raw];      % [time(s), ML_raw(mm)]
+COP_ML_time_smooth = [tVec mlRel_smooth];   % [time(s), ML_smoothed(mm)]
+
+assignin('base', 'COP_ML_time_raw',    COP_ML_time_raw);
+assignin('base', 'COP_ML_time_smooth', COP_ML_time_smooth);
+
+disp('COP_ML_time_raw    (time x ML_raw) has been saved to the workspace.');
+disp('COP_ML_time_smooth (time x ML_smoothed) has been saved to the workspace.');
